@@ -1,4 +1,5 @@
 use crate::model::ThreadMetadata;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
@@ -34,6 +35,7 @@ pub fn rollout_item_affects_thread_metadata(item: &RolloutItem) -> bool {
     match item {
         RolloutItem::SessionMeta(_) | RolloutItem::TurnContext(_) => true,
         RolloutItem::EventMsg(EventMsg::TokenCount(_) | EventMsg::UserMessage(_)) => true,
+        RolloutItem::ResponseItem(ResponseItem::Message { role, .. }) if role == "user" => true,
         RolloutItem::EventMsg(_) | RolloutItem::ResponseItem(_) | RolloutItem::Compacted(_) => {
             false
         }
@@ -98,8 +100,31 @@ fn apply_event_msg(metadata: &mut ThreadMetadata, event: &EventMsg) {
     }
 }
 
-fn apply_response_item(_metadata: &mut ThreadMetadata, _item: &ResponseItem) {
-    // Title and first_user_message are derived from EventMsg::UserMessage only.
+fn apply_response_item(metadata: &mut ThreadMetadata, item: &ResponseItem) {
+    if let ResponseItem::Message { role, content, .. } = item
+        && role == "user"
+        && let Some(text) = response_item_user_text(content)
+    {
+        if metadata.first_user_message.is_none() {
+            metadata.first_user_message = Some(text.clone());
+        }
+        if metadata.title.is_empty() {
+            metadata.title = text;
+        }
+    }
+}
+
+fn response_item_user_text(content: &[ContentItem]) -> Option<String> {
+    let text = content
+        .iter()
+        .filter_map(|item| match item {
+            ContentItem::InputText { text } => Some(text.as_str()),
+            ContentItem::InputImage { .. } | ContentItem::OutputText { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn strip_user_message_prefix(text: &str) -> &str {
@@ -160,13 +185,140 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn response_item_user_messages_do_not_set_title_or_first_user_message() {
+    fn response_item_user_messages_set_title_and_first_user_message() {
         let mut metadata = metadata_for_test();
         let item = RolloutItem::ResponseItem(ResponseItem::Message {
             id: None,
             role: "user".to_string(),
             content: vec![ContentItem::InputText {
                 text: "hello from response item".to_string(),
+            }],
+            end_turn: None,
+            phase: None,
+        });
+
+        apply_rollout_item(&mut metadata, &item, "test-provider");
+
+        assert_eq!(
+            metadata.first_user_message.as_deref(),
+            Some("hello from response item")
+        );
+        assert_eq!(metadata.title, "hello from response item");
+    }
+
+    #[test]
+    fn response_item_user_message_is_fallback_for_event_msg() {
+        let mut metadata = metadata_for_test();
+        let event_item = RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
+            message: format!("{USER_MESSAGE_BEGIN} actual user request"),
+            images: Some(vec![]),
+            local_images: vec![],
+            text_elements: vec![],
+        }));
+        let response_item = RolloutItem::ResponseItem(ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: "hello from response item".to_string(),
+            }],
+            end_turn: None,
+            phase: None,
+        });
+
+        apply_rollout_item(&mut metadata, &event_item, "test-provider");
+        apply_rollout_item(&mut metadata, &response_item, "test-provider");
+
+        assert_eq!(
+            metadata.first_user_message.as_deref(),
+            Some("actual user request")
+        );
+        assert_eq!(metadata.title, "actual user request");
+    }
+
+    #[test]
+    fn response_item_user_message_sets_metadata_when_event_msg_absent() {
+        let mut metadata = metadata_for_test();
+        let item = RolloutItem::ResponseItem(ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![
+                ContentItem::InputText {
+                    text: "  hello".to_string(),
+                },
+                ContentItem::OutputText {
+                    text: "ignored".to_string(),
+                },
+                ContentItem::InputText {
+                    text: " from response item  ".to_string(),
+                },
+            ],
+            end_turn: None,
+            phase: None,
+        });
+
+        apply_rollout_item(&mut metadata, &item, "test-provider");
+
+        assert_eq!(
+            metadata.first_user_message.as_deref(),
+            Some("hello from response item")
+        );
+        assert_eq!(metadata.title, "hello from response item");
+    }
+
+    #[test]
+    fn response_item_assistant_message_does_not_set_metadata() {
+        let mut metadata = metadata_for_test();
+        let item = RolloutItem::ResponseItem(ResponseItem::Message {
+            id: None,
+            role: "assistant".to_string(),
+            content: vec![ContentItem::OutputText {
+                text: "assistant reply".to_string(),
+            }],
+            end_turn: None,
+            phase: None,
+        });
+
+        apply_rollout_item(&mut metadata, &item, "test-provider");
+
+        assert_eq!(metadata.first_user_message, None);
+        assert_eq!(metadata.title, "");
+    }
+
+    #[test]
+    fn rollout_item_affects_metadata_for_user_response_item() {
+        let user_item = RolloutItem::ResponseItem(ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: "hello".to_string(),
+            }],
+            end_turn: None,
+            phase: None,
+        });
+        let assistant_item = RolloutItem::ResponseItem(ResponseItem::Message {
+            id: None,
+            role: "assistant".to_string(),
+            content: vec![ContentItem::OutputText {
+                text: "hi".to_string(),
+            }],
+            end_turn: None,
+            phase: None,
+        });
+
+        assert!(super::rollout_item_affects_thread_metadata(&user_item));
+        assert!(!super::rollout_item_affects_thread_metadata(
+            &assistant_item
+        ));
+    }
+
+    #[test]
+    fn response_item_user_message_with_images_only() {
+        let mut metadata = metadata_for_test();
+        let item = RolloutItem::ResponseItem(ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputImage {
+                image_url: "https://example.com/image.png".to_string(),
             }],
             end_turn: None,
             phase: None,
