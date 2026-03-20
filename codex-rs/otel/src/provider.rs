@@ -65,8 +65,22 @@ impl OtelProvider {
     }
 
     pub fn from(settings: &OtelSettings) -> Result<Option<Self>, Box<dyn Error>> {
-        let log_enabled = !matches!(settings.exporter, OtelExporter::None);
-        let trace_enabled = !matches!(settings.trace_exporter, OtelExporter::None);
+        let log_enabled = match &settings.exporter {
+            OtelExporter::None => false,
+            OtelExporter::Statsig => {
+                debug!("Statsig exporter is metrics-only; ignoring log exporter setting.");
+                false
+            }
+            OtelExporter::OtlpGrpc { .. } | OtelExporter::OtlpHttp { .. } => true,
+        };
+        let trace_enabled = match &settings.trace_exporter {
+            OtelExporter::None => false,
+            OtelExporter::Statsig => {
+                debug!("Statsig exporter is metrics-only; ignoring trace exporter setting.");
+                false
+            }
+            OtelExporter::OtlpGrpc { .. } | OtelExporter::OtlpHttp { .. } => true,
+        };
 
         let metric_exporter = crate::config::resolve_exporter(&settings.metrics_exporter);
         let metrics = if matches!(metric_exporter, OtelExporter::None) {
@@ -445,6 +459,39 @@ mod tests {
         assert!(is_trace_safe_target("codex_otel.trace_safe.summary"));
         assert!(!is_trace_safe_target("codex_otel.log_only"));
         assert!(!is_trace_safe_target("codex_otel.network_proxy"));
+    }
+
+    #[test]
+    fn statsig_log_exporter_is_ignored() {
+        let mut settings = test_otel_settings();
+        settings.exporter = OtelExporter::Statsig;
+
+        let provider =
+            OtelProvider::from(&settings).expect("statsig log exporter should be ignored");
+
+        assert_eq!(provider.is_none(), true);
+    }
+
+    #[test]
+    fn statsig_trace_exporter_is_ignored() {
+        let mut settings = test_otel_settings();
+        settings.trace_exporter = OtelExporter::Statsig;
+
+        let provider =
+            OtelProvider::from(&settings).expect("statsig trace exporter should be ignored");
+
+        assert_eq!(provider.is_none(), true);
+    }
+
+    #[test]
+    fn statsig_default_metrics_only_settings_remain_disabled_under_test() {
+        let mut settings = test_otel_settings();
+        settings.metrics_exporter = OtelExporter::Statsig;
+
+        let provider = OtelProvider::from(&settings)
+            .expect("statsig metrics exporter is disabled by resolve_exporter under cfg(test)");
+
+        assert_eq!(provider.is_none(), true);
     }
 
     fn test_otel_settings() -> OtelSettings {
